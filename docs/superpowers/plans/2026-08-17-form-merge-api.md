@@ -4,7 +4,7 @@
 
 **Goal:** Add an API endpoint that overwrites a single form's JSON within an existing app, without touching any other form, module, or app-level field.
 
-**Architecture:** A new `_merge_form_into_app(existing_app_json, module_unique_id, form_unique_id, form_source, extra_properties=None)` helper lives next to `_merge_source_into_app` in `corehq/apps/app_manager/models/applications.py`. It locates the target module by `unique_id`, then the target form within that module's `forms` list by `unique_id`, and replaces only that form's dict — everything else in the app JSON is returned unchanged. A new `overwrite_form_from_source(domain, app_id, module_id, form_id, source, extra_properties=None)` wraps the helper the same way `overwrite_app_from_source` wraps `_merge_source_into_app` (load doc, merge, `wrap_app`, save). A new view `merge_form_api` in `corehq/apps/app_manager/views/app_import_api.py` exposes it at `PUT /a/<domain>/apps/api/<app_id>/modules/<module_id>/forms/<form_id>/`, following the exact decorator stack and JSON-error-response conventions already used by `import_app_api`.
+**Architecture:** A new `_merge_form_into_app(existing_app_json, module_unique_id, form_unique_id, form_source, extra_properties=None)` helper lives next to `_merge_source_into_app` in `corehq/apps/app_manager/models/applications.py`. It locates the target module by `unique_id`, then the target form within that module's `forms` list by `unique_id`, and replaces only that form's dict — everything else in the app JSON is returned unchanged. Form XML is not part of that dict — it lives as a couch attachment on the app doc named `"<form_unique_id>.xml"`, exposed via the `Form.source` descriptor (`corehq/apps/app_manager/models/forms.py:74-112`) — so the request body may include a reserved `_source_xml` key (a raw XML string) alongside the form's JSON fields; `overwrite_form_from_source` pops it before merging and, if present, assigns it to `app.get_form(form_id).source` after `wrap_app`, which updates the attachment and re-derives `xmlns`. If `_source_xml` is absent, the existing form XML is left untouched, matching the overlay semantics `_merge_source_into_app` already uses for app-level fields. A new `overwrite_form_from_source(domain, app_id, module_id, form_id, source, extra_properties=None)` wraps `_merge_form_into_app` the same way `overwrite_app_from_source` wraps `_merge_source_into_app` (load doc, merge, `wrap_app`, apply XML if given, save). A new view `merge_form_api` in `corehq/apps/app_manager/views/app_import_api.py` exposes it at `PUT /a/<domain>/apps/api/<app_id>/modules/<module_id>/forms/<form_id>/`, following the exact decorator stack and JSON-error-response conventions already used by `import_app_api`.
 
 **Tech Stack:** Django views, Couch app docs (`get_app_doc`/`wrap_app`), pytest + Django `TestCase`.
 
@@ -14,7 +14,8 @@
 - Error responses use `JsonResponse({'success': False, 'error': ...}, status=...)` — never raise raw exceptions to the client.
 - `_merge_form_into_app` must not recurse into nested JSON beyond locating module/form by `unique_id` — whole-form replace, matching the existing shallow-merge style of `_merge_source_into_app`.
 - New model with a `domain` field is NOT introduced by this change — no dump/deletion registration needed.
-- Tests must cover: happy path, module not found, form not found, mismatched `doc_type`/app id (if applicable), and the view-level auth/permission/404 cases, matching the patterns in `test_app_update_from_source.py` and the `import_app_api` tests in `test_views.py`.
+- Tests must cover: happy path, module not found, form not found, mismatched `doc_type`/app id (if applicable), the `_source_xml` present/absent cases, and the view-level auth/permission/404 cases, matching the patterns in `test_app_update_from_source.py` and the `import_app_api` tests in `test_views.py`.
+- `_source_xml` is a reserved top-level key in the request body, not a real `Form` JSON field — pop it before handing the remaining dict to `_merge_form_into_app` so it never ends up stored as a form property.
 
 ---
 
@@ -212,10 +213,11 @@ git commit -m "feat: add _merge_form_into_app for single-form app updates"
 **Interfaces:**
 - Consumes: `_merge_form_into_app` from Task 1 (exact signature above); `get_app_doc(domain, app_id)`, `wrap_app(doc)` (both already imported in `applications.py`); `AppEditingError` (already imported).
 - Produces: `overwrite_form_from_source(domain: str, app_id: str, module_id: str, form_id: str, source: dict, extra_properties: dict | None = None) -> Application`
+  - `source` may contain a reserved `_source_xml: str` key. It is popped out before the remaining dict is passed to `_merge_form_into_app`, then — if present — assigned to `app.get_form(form_id).source` after `wrap_app`, which updates the form's XML attachment (`"<form_id>.xml"`) and re-derives `xmlns` (see `FormSource.__set__`, `corehq/apps/app_manager/models/forms.py:101-112`). If absent, the form's existing XML attachment is left untouched.
   - Raises `ResourceNotFound` if `app_id` does not exist in `domain` (propagated from `get_app_doc`).
   - Raises `AppEditingError` if the module/form is not found (propagated from `_merge_form_into_app`).
   - Saves the app via `app.save()` and returns the saved `Application` instance with its version bumped.
-  - Unlike `overwrite_app_from_source`, does NOT touch `_attachments`, report-config remapping, or media valid-domains — this endpoint only ever changes one form's content, which cannot introduce new multimedia or report references not already reachable through normal form editing.
+  - Unlike `overwrite_app_from_source`, does NOT touch the app-level `_attachments` dict, report-config remapping, or media valid-domains — the only attachment this endpoint ever writes is the target form's own XML, via the `Form.source` setter, not `save_attachments`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -271,6 +273,42 @@ class OverwriteFormFromSourceTests(TestCase):
         )
 
         assert updated_app.comment == 'merged via api'
+
+    def test_updates_form_xml_when_source_xml_provided(self):
+        # use get_blank_form_xml so the XML is valid enough for wrapped_xform()
+        # to parse without error (FormSource.__set__ derives xmlns from it)
+        from corehq.apps.app_manager.views.utils import get_blank_form_xml
+        new_xml = get_blank_form_xml('Updated Form Name')
+
+        updated_app = overwrite_form_from_source(
+            self.domain.name, self.app._id, self.module_id, self.form_id,
+            {'name': {'en': 'Updated Form Name'}, '_source_xml': new_xml},
+        )
+
+        form = updated_app.get_module_by_unique_id(self.module_id).get_form_by_unique_id(self.form_id)
+        assert form.source == new_xml
+
+    def test_leaves_form_xml_unchanged_when_source_xml_absent(self):
+        form_before = self.app.get_module_by_unique_id(self.module_id).get_form_by_unique_id(self.form_id)
+        original_source = form_before.source
+
+        updated_app = overwrite_form_from_source(
+            self.domain.name, self.app._id, self.module_id, self.form_id,
+            {'name': {'en': 'Updated Form Name'}},
+        )
+
+        form_after = updated_app.get_module_by_unique_id(self.module_id).get_form_by_unique_id(self.form_id)
+        assert form_after.source == original_source
+
+    def test_source_xml_not_stored_as_form_json_field(self):
+        updated_app = overwrite_form_from_source(
+            self.domain.name, self.app._id, self.module_id, self.form_id,
+            {'name': {'en': 'Updated Form Name'}, '_source_xml': '<h:html/>'},
+        )
+
+        form = updated_app.get_module_by_unique_id(self.module_id).get_form_by_unique_id(self.form_id)
+        assert not hasattr(form, '_source_xml')
+        assert '_source_xml' not in form.to_json()
 ```
 
 - [ ] **Step 2: Run tests to verify they fail**
@@ -288,12 +326,25 @@ def overwrite_form_from_source(domain, app_id, module_id, form_id, source, extra
     from an uploaded JSON ``source``, leaving all other forms, modules, and
     app-level fields untouched.
 
+    ``source`` may include a reserved ``_source_xml`` key containing the
+    form's new XForm XML; if present it is applied via the ``Form.source``
+    setter (which updates the form's XML attachment) rather than being
+    merged into the form's JSON. If absent, the form's existing XML is left
+    untouched.
+
     Raises ``ResourceNotFound`` if the app does not exist in ``domain`` and
     ``AppEditingError`` if the module or form cannot be found.
     """
+    source = dict(source)
+    source_xml = source.pop('_source_xml', None)
+
     app_doc = get_app_doc(domain, app_id)
     merged = _merge_form_into_app(app_doc, module_id, form_id, source, extra_properties)
     app = wrap_app(merged)
+
+    if source_xml is not None:
+        app.get_form(form_id).source = source_xml
+
     app.save()
     return app
 ```
@@ -301,7 +352,7 @@ def overwrite_form_from_source(domain, app_id, module_id, form_id, source, extra
 - [ ] **Step 4: Run tests to verify they pass**
 
 Run: `uv run pytest --reusedb=1 corehq/apps/app_manager/tests/test_app_update_from_source.py::OverwriteFormFromSourceTests -v`
-Expected: PASS (5 tests)
+Expected: PASS (8 tests)
 
 - [ ] **Step 5: Commit**
 
@@ -402,6 +453,20 @@ class MergeFormApiTests(TestCase):
         response = self.client.get(self._url())
 
         assert response.status_code == 405
+
+    def test_merges_form_xml_when_source_xml_provided(self):
+        from corehq.apps.app_manager.views.utils import get_blank_form_xml
+        new_xml = get_blank_form_xml('Updated Via API')
+        payload = {'name': {'en': 'Updated Via API'}, '_source_xml': new_xml}
+
+        response = self.client.put(
+            self._url(), data=json.dumps(payload), content_type='application/json'
+        )
+
+        assert response.status_code == 200
+        app = Application.get(self.app._id)
+        form = app.get_module_by_unique_id(self.module_id).get_form_by_unique_id(self.form_id)
+        assert form.source == new_xml
 ```
 
 - [ ] **Step 2: Run tests to verify they fail**
@@ -464,7 +529,7 @@ In `corehq/apps/app_manager/urls.py`:
 - [ ] **Step 4: Run tests to verify they pass**
 
 Run: `uv run pytest --reusedb=1 corehq/apps/app_manager/tests/test_views.py::MergeFormApiTests -v`
-Expected: PASS (5 tests)
+Expected: PASS (6 tests)
 
 - [ ] **Step 5: Commit**
 
@@ -495,7 +560,7 @@ Read whatever file(s) that finds to match its existing structure and tone exactl
 Document, following the same structure as the `import_app_api` section found in Step 1:
 - `PUT /a/<domain>/apps/api/<app_id>/modules/<module_id>/forms/<form_id>/`
 - Auth: same as `import_app_api` (API key / digest via `api_auth()`, requires `edit_apps` permission)
-- Request body: raw JSON object representing the new form content (same shape as a form entry inside an app's `modules[i].forms[j]`, minus `unique_id` which is taken from the URL)
+- Request body: raw JSON object representing the new form content (same shape as a form entry inside an app's `modules[i].forms[j]`, minus `unique_id` which is taken from the URL), plus an optional reserved `_source_xml` key (string) containing the form's new XForm XML. If `_source_xml` is omitted, the form's existing XML is left unchanged.
 - Success response: `{"success": true, "app_id": "...", "version": <int>}`, status 200
 - Error responses: `{"success": false, "error": "..."}` with status 404 (app not found) or 400 (module/form not found, invalid JSON)
 
